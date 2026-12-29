@@ -1,0 +1,2068 @@
+---
+title: "STAT 6302 Final Project"
+author: "Alex Lunney"
+format: 
+  html:
+    toc: true
+    embed-resources: true
+    code-fold: true
+    code-line-numbers: true
+    code-summary: "SHOW ME THE CODE!"
+    code-tools: true
+    theme: yeti
+editor: visual
+---
+
+```{r}
+library(purrr)
+library(tidyr)
+library(golfastr)
+library(rvest)
+library(dplyr)
+library(stringr)
+library(tibble)
+library(readr)
+library(stringi)
+library(themis)
+library(tidyverse)
+library(tidymodels)
+library(ISLR)
+library(finetune)
+library(probably)
+```
+
+## Masters Data Scrape
+
+```{r}
+years <- c(2001:2019, 2021:2022)
+
+masters_results <- map_dfr(years, \(yr) {
+  load_leaderboard(yr, "Masters") %>%
+    mutate(year = yr)
+})
+
+
+#Filter out covid tournament
+masters_results <- masters_results %>%
+  filter(tournament_id != 401219478)
+
+
+# #Check covid year gone
+# masters_results %>% count(player_name, year) %>% filter(n > 1)
+
+
+
+
+#We want position, top10_finish, made_cut
+masters_results_clean <- masters_results %>%
+  mutate(
+    position_num = as.numeric(str_extract(as.character(position), "\\d+")),
+    
+    # crude rule: completed 72-hole event
+    completed_72 = if_else(!is.na(total_score) & total_score >= 250, 1, 0),
+    
+    top10_finish = if_else(!is.na(position_num) & position_num <= 10, 1, 0),
+    
+    made_cut = completed_72
+  )
+
+
+# # View Missing scores
+# colSums(is.na(masters_results_clean))
+
+#They are all players who WD from tourny
+# masters_results_clean %>%
+#   filter(is.na(total_score)) %>%
+#   View()
+
+
+masters_history <- masters_results_clean %>%
+  distinct(player_id, player_name, year) %>%
+  arrange(player_id, year) %>%
+  mutate(
+    history = map2(player_id, year, \(pid, yr) {
+      prior <- masters_results_clean %>%
+        filter(player_id == pid, year < yr)
+
+      tibble(
+        masters_starts_prior = nrow(prior),
+        masters_first_timer = if_else(nrow(prior) == 0, 1, 0),
+        masters_cuts_made_prior = sum(prior$made_cut, na.rm = TRUE),
+        masters_missed_cuts_prior = sum(1 - prior$made_cut, na.rm = TRUE),
+        masters_top10s_prior = sum(prior$top10_finish, na.rm = TRUE),
+        masters_best_finish_prior =
+          if_else(any(!is.na(prior$position_num)),
+                  min(prior$position_num, na.rm = TRUE),
+                  NA_real_),
+        masters_finish_last_prior =
+          if_else(nrow(prior) == 0,
+                  NA_real_,
+                  prior %>%
+                    arrange(desc(year)) %>%
+                    slice(1) %>%
+                    pull(position_num) %>%
+                    .[1])
+      )
+    })
+  ) %>%
+  unnest(history)
+
+
+
+
+
+# #488 first timers
+# colSums(is.na(masters_history))
+
+#remove best finish and most recent finish due to the first timers na
+masters_history = masters_history %>%
+  select(-masters_best_finish_prior,-masters_finish_last_prior)
+
+
+
+
+
+#Clean names function 
+clean_name <- function(x) {
+  x %>%
+    stri_trans_general("Latin-ASCII") %>%  # fix accents
+    str_replace_all("[^a-zA-Z ]", "") %>%  # remove punctuation
+    str_to_lower() %>%
+    str_squish()
+}
+
+
+#Clean names 
+masters_history <- masters_history %>%
+  mutate(player_name = clean_name(player_name))
+
+
+
+masters_results_clean <- masters_results_clean %>%
+  mutate(player_name = clean_name(player_name))
+
+
+
+
+
+```
+
+## Merge data
+
+```{r}
+
+
+# Read train files
+train_data1 <- read.csv("/Users/alexlunney/Desktop/STAT 6302/2022Masters_pred_data.csv")
+train_data2 <- read.csv("/Users/alexlunney/Desktop/STAT 6302/2022Masters_past5.csv") %>%
+  rename(year = Year)
+
+# Read test files
+test_data1 <- read.csv("/Users/alexlunney/Desktop/STAT 6302/2022Masters_PREDICTIONDATA.csv")
+test_data2 <- read.csv("/Users/alexlunney/Desktop/STAT 6302/2022Masters_PREDICTIONDATA_past5.csv") %>%
+  rename(year = Year)
+
+
+
+# Clean names BEFORE joins
+train_data1 <- train_data1 %>% mutate(player_name = clean_name(player_name))
+train_data2 <- train_data2 %>% mutate(player_name = clean_name(player_name))
+test_data1  <- test_data1  %>% mutate(player_name = clean_name(player_name))
+test_data2  <- test_data2  %>% mutate(player_name = clean_name(player_name))
+
+
+# Join train data
+train_data <- train_data1 %>%
+  left_join(train_data2, by = c("player_name", "year"))
+
+# Get full 2022 Masters field
+masters_2022 <- masters_results_clean %>%
+  filter(year == 2022) %>%
+  select(player_name, year) %>%
+  distinct()
+
+# Start 2022 test data with the FULL Masters field
+test_data <- masters_2022 %>%
+  left_join(test_data1, by = c("player_name", "year")) %>%
+  left_join(test_data2, by = c("player_name", "year"))
+
+# Combine train + test
+train_data <- train_data %>%
+  mutate(x_of_attempts = as.numeric(x_of_attempts))
+
+test_data <- test_data %>%
+  mutate(x_of_attempts = as.numeric(x_of_attempts))
+
+all_data <- bind_rows(train_data, test_data)
+
+# Now join Masters history and actual Masters results
+all_data <- all_data %>%
+  left_join(masters_history, by = c("player_name", "year")) %>%
+  left_join(masters_results_clean, by = c("player_name", "year")) %>%
+  distinct(player_name, year, .keep_all = TRUE)
+
+
+
+#cleaning/remove uneccesary vars
+all_data = all_data %>%
+  select(-X.x,-hole_proximity,-x_of_attempts,-masters_finish,-total_score.x,-X.y,-past5_n_sgt2g,-past5_n_sgputt,-past5_n_sgarg,-past5_n_sa,-player_id.y,-player_id.x,-tournament_id,-tournament_name,-score_to_par,-position_num,-completed_72)%>%
+  rename(total_score = total_score.y, top_10_season = top_10)
+
+
+# remove the nas for no data on finish wd players
+all_data <- all_data %>%
+  filter(!is.na(total_score))
+
+
+colSums(is.na(all_data))
+
+#Masters cuts_made_prior Stat
+all_data = all_data %>%
+  mutate(
+    masters_cut_rate_prior = if_else(
+      masters_starts_prior > 0,
+      masters_cuts_made_prior / masters_starts_prior,
+      0
+    )
+  )
+
+
+#Remove injured players or WD still in data
+
+all_data <- all_data %>%
+  filter(
+    !(player_name == "nick faldo" & year == 2005),
+    !(player_name == "paul casey" & year == 2022),
+    !(player_name == "louis oosthuizen" & year == 2022),
+    !(player_name == "jason day" & year == 2012),
+    !(player_name == "billy casper" & year == 2005),
+    !(player_name == "thongchai jaidee" & year == 2010),
+    !(player_name == "prayad marksaeng" & year == 2008)
+  )
+```
+
+-   Outcomes: position, total_score, top10_finish, made_cut
+
+-   
+
+## EDA
+
+```{r}
+
+
+library(tidyr)
+library(ggplot2)
+
+vars1 <- c(
+  "top_10_season", "wins",
+  "score_average", "rounds", "bounce_back",
+  "driving_accuracy", "driving_distance",
+  "gir", "putts_round", "scramble"
+)
+
+vars2 <- c(
+  "sg_putt", "sg_t2g", "sg_total",
+  "sg_approach", "sg_tee", "sg_ar",
+  "par4_sa", "par3_sa", "par5_sa"
+)
+
+vars3 <- c(
+  "covered_tee", "left_rough", "right_rough",
+  "fair_bunk", "gir_fair", "gir_not_fair",
+ "go_for_green","sand_save"
+)
+
+vars4 <- c(
+  "putt_25", "putt15_25", "putt10_15",
+  "putt_10", "finround_sa",
+  "past5_sgt2g", "past5_sgputt",
+  "past5_sgarg", "past5_sa"
+)
+
+vars5 <- c(
+  "masters_starts_prior",
+  "masters_first_timer",
+  "masters_cuts_made_prior",
+  "masters_missed_cuts_prior",
+  "masters_top10s_prior",
+  "masters_cut_rate_prior"
+)
+
+
+make_boxplots <- function(data, vars, title){
+
+  data %>%
+    mutate(
+      ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+    ) %>%
+    select(top10_finish, all_of(vars)) %>%
+    pivot_longer(
+      cols = -top10_finish,
+      names_to = "variable",
+      values_to = "value"
+    ) %>%
+    ggplot(aes(x = factor(top10_finish), y = value)) +
+    geom_boxplot() +
+    facet_wrap(~ variable, scales = "free", ncol = 3) +
+    theme_bw() +
+    labs(
+      x = "Top 10 Finish",
+      y = "Value",
+      title = title
+    )
+}
+
+
+make_boxplots <- function(data, vars, title){
+
+  data %>%
+    mutate(
+      top10_finish = factor(
+        top10_finish,
+        levels = c(0, 1),
+        labels = c("Not Top 10", "Top 10")
+      )
+    ) %>%
+    select(top10_finish, all_of(vars)) %>%
+    pivot_longer(
+      cols = -top10_finish,
+      names_to = "variable",
+      values_to = "value"
+    ) %>%
+    ggplot(aes(x = top10_finish, y = value, fill = top10_finish)) +
+    
+    geom_boxplot(
+      outlier.alpha = 0.25,
+      width = 0.65
+    ) +
+    
+    facet_wrap(~ variable, scales = "free", ncol = 3) +
+    
+    theme_bw() +
+    
+    labs(
+      x = "",
+      y = "Value",
+      title = title
+    ) +
+    
+    theme(
+      legend.position = "none",
+      
+      plot.title = element_text(
+        size = 16,
+        face = "bold",
+        hjust = 0.5
+      ),
+      
+      strip.text = element_text(
+        size = 10,
+        face = "bold"
+      ),
+      
+      axis.text.x = element_text(
+        size = 9,
+        face = "bold"
+      ),
+      
+      axis.text.y = element_text(size = 8)
+    )
+}
+
+
+make_boxplots(all_data, vars1, "General Performance Variables")
+make_boxplots(all_data, vars2, "Strokes Gained Variables")
+make_boxplots(all_data, vars3, "Miscoulanious Variables")
+make_boxplots(all_data, vars4, "Recent Performance Variables")
+make_boxplots(all_data, vars5, "Masters History Variables")
+
+
+#Subset important boxplots for paper 
+vars11 <- c(
+  "top_10_season",
+  "score_average", "bounce_back",
+  "driving_accuracy", "driving_distance",
+  "gir"
+)
+
+vars22 <- c(
+  "sg_putt", "sg_t2g", "sg_total",
+  "sg_approach", "sg_tee", "sg_ar"
+)
+
+vars33 <- c(
+  "covered_tee", "masters_cuts_made_prior",
+  "fair_bunk", "gir_fair", "gir_not_fair",
+ "go_for_green"
+)
+
+vars44 <- c("past5_sgt2g", "past5_sgputt",
+  "past5_sgarg", "past5_sa"
+)
+
+
+make_boxplots(all_data, vars11, "General Performance Variables")
+make_boxplots(all_data, vars22, "Strokes Gained Variables")
+make_boxplots(all_data, vars33, "Miscoulanious Variables")
+make_boxplots(all_data, vars44, "Recent Performance Variables")
+
+
+
+### Post Hoc Analsis
+
+model_favorites <- c("justin thomas", "will zalatoris", "cameron smith")
+
+make_fav_boxplots <- function(data, vars, title){
+
+  data %>%
+    filter(year == 2022) %>%
+    mutate(
+      model_group = if_else(
+        player_name %in% model_favorites,
+        "Model Top 3",
+        "Rest of 2022 Field"
+      )
+    ) %>%
+    select(model_group, all_of(vars)) %>%
+    pivot_longer(
+      cols = -model_group,
+      names_to = "variable",
+      values_to = "value"
+    ) %>%
+    ggplot(aes(x = model_group, y = value, fill = model_group)) +
+    geom_boxplot(outlier.alpha = 0.25, width = 0.65) +
+    facet_wrap(~ variable, scales = "free", ncol = 3) +
+    theme_bw() +
+    labs(
+      x = "",
+      y = "Value",
+      title = title
+    ) +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+      strip.text = element_text(size = 10, face = "bold"),
+      axis.text.x = element_text(size = 8, face = "bold")
+    )
+}
+
+
+
+make_fav_boxplots(all_data, vars11, "2022 Model Top 3 vs Rest: General Performance")
+make_fav_boxplots(all_data, vars22, "2022 Model Top 3 vs Rest: Strokes Gained")
+make_fav_boxplots(all_data, vars33, "2022 Model Top 3 vs Rest: Accuracy and Masters History")
+make_fav_boxplots(all_data, vars44, "2022 Model Top 3 vs Rest: Recent Form")
+
+
+
+
+
+# 
+# ggplot(all_data, aes(x = factor(top10_finish), y = sg_total)) +
+#   geom_boxplot() +
+#   labs(x = "Top 10 Finish", y = "SG Total")
+# 
+# 
+# 
+# ggplot(all_data, aes(x = factor(top10_finish), y = masters_cuts_made_prior)) +
+#   geom_boxplot() +
+#   labs(x = "Top 10 Finish", y = "Prior Masters Starts")
+
+
+
+library(corrplot)
+
+num_data <- all_data %>%
+  select(where(is.numeric)) %>%
+  select(-year, -top10_finish, -made_cut, -total_score)
+
+corr_mat <- cor(num_data, use = "pairwise.complete.obs")
+
+corrplot(corr_mat, method = "color", tl.cex = 0.6)
+
+
+
+
+# all_data %>%
+#   mutate(bin = ntile(sg_total, 10)) %>%
+#   group_by(bin) %>%
+#   summarize(
+#     avg_sg = mean(sg_total),
+#     top10_rate = mean(top10_finish == 1)
+#   ) %>%
+#   ggplot(aes(avg_sg, top10_rate)) +
+#   geom_point() +
+#   geom_line()
+
+
+# #Check non linearity for splines
+# 
+# nonlinear_vars <- c(
+#   "ranking",
+#   "masters_starts_prior",
+#   "masters_cut_rate_prior",
+#   "masters_top10s_prior",
+#   "sg_total",
+#   "sg_approach",
+#   "past5_sgt2g",
+#   "past5_sgputt",
+#   "driving_distance",
+#   "gir",
+#   "scramble"
+# )
+# 
+# all_data %>%
+#   filter(!is.na(position)) %>%
+#   mutate(
+#     ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+#   ) %>%
+#   select(position, all_of(nonlinear_vars)) %>%
+#   pivot_longer(
+#     cols = -position,
+#     names_to = "variable",
+#     values_to = "value"
+#   ) %>%
+#   filter(!is.na(value)) %>%
+#   group_by(variable) %>%
+#   mutate(bin = ntile(value, 10)) %>%
+#   group_by(variable, bin) %>%
+#   summarize(
+#     avg_x = mean(value, na.rm = TRUE),
+#     avg_position = mean(position, na.rm = TRUE),
+#     .groups = "drop"
+#   ) %>%
+#   ggplot(aes(x = avg_x, y = avg_position)) +
+#   geom_point() +
+#   geom_line() +
+#   facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+#   theme_bw() +
+#   labs(
+#     x = "Average Predictor Value by Bin",
+#     y = "Average Masters Finish Position",
+#     title = "Checking Nonlinear Relationships with Finish Position"
+#   )
+
+```
+
+## Logistic Regression (Top10_Finish)
+
+-   ranking: Na set to 100 (min tour status ranking), change to numeric
+
+-   top_10_season: set to 0
+
+-   wins: set to 0
+
+-   Everything else impute to median.
+
+```{r}
+
+set.seed(123)
+
+logit_data = all_data %>%
+  select(-made_cut,-total_score,-position,-masters_missed_cuts_prior,-masters_cuts_made_prior)
+
+
+logit_data$top10_finish = as.factor(logit_data$top10_finish)
+
+#str(logit_data)
+
+#split
+masters_split <- make_splits(
+  logit_data %>% filter(year < 2022),
+  logit_data %>% filter(year == 2022))
+
+masters.train <- training(masters_split)
+masters.test <- testing(masters_split)
+
+
+#train NIR 0.8916129
+mean(masters.train$top10_finish == 0)
+
+
+masters_recipe <- recipe(top10_finish ~ ., data = masters.train) %>%
+  step_mutate(year = as.factor(year)) %>%
+  update_role(year,player_name, new_role = "id") %>%
+
+  # fix prox vars
+  step_mutate(
+    prox_fair =
+      as.numeric(stringr::str_extract(prox_fair, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_fair, "(?<=')\\s*\\d+")) / 12,
+    prox_rough =
+      as.numeric(stringr::str_extract(prox_rough, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_rough, "(?<=')\\s*\\d+")) / 12,
+    prox_arg =
+      as.numeric(stringr::str_extract(prox_arg, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_arg, "(?<=')\\s*\\d+")) / 12
+  ) %>%
+  
+  # fix ranking
+  step_mutate(
+    ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+  ) %>%
+  
+  # constant imputations
+  step_mutate(
+    ranking = ifelse(is.na(ranking), 100, ranking),
+    wins = ifelse(is.na(wins), 0, wins),
+    top_10_season = ifelse(is.na(top_10_season), 0, top_10_season)
+  ) %>%
+  
+  # median for rest
+  step_impute_median(all_numeric_predictors()) %>%
+  #step_ns(masters_starts_prior, deg_free = 3) %>%
+  #step_ns(ranking, deg_free = 3) %>%
+  #step_ns(masters_cut_rate_prior, deg_free = 3) %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_smote(top10_finish, over_ratio = tune())
+
+
+
+masters_folds <- vfold_cv(masters.train, v = 10, repeats = 5, strata = top10_finish)
+
+ctrl <- control_resamples(save_pred = TRUE)
+
+#str(masters.train)
+
+```
+
+### Elastic Net
+
+-   Optimal tuning param:
+
+    -   Penalty: 0.137
+
+    -   Mixture: 0.2
+
+    -   Over ratio: 0.5
+
+-   Coef Kept:
+
+    -   Ranking, score_average, driving accuracy, driving distance, putts_round, sg_t2g, sg_total,sg_approach, par4_sa, covered tee, gir_not_fair, past5_sg2t, past5_sa, masters_first_timer, masters_top10s_prior, masters_cut_rate_prior
+
+-   Results:
+
+    -   Accuracy: 0.8351
+
+    -   Kappa: 0.2553
+
+    -   Sens: 0.8888
+
+    -   Spec: 0.4000
+
+    -   ROC AUC: 0.7815
+
+    -   brier: 0.1433
+
+-   Actual Results
+
+    -   Predicted top 10
+
+        -   Justin Thomas (T8)
+
+        -   Cameron Smith (T3)
+
+        -   Will Zalatoris (T6)
+
+        -   Xander Schauffele (Cut)
+
+        -   Jon Rahm (T27)
+
+        -   Hideki Matsuyama (T14)
+
+        -   Matt Fitzpatrick
+
+        -   Luke List
+
+        -   Scottie Scheffler (1)
+
+        -   Jordan Spieth (Cut)
+
+-   Spline Options
+
+    -   Masters Starts prior : 3 correct in top 10
+
+    -   Ranking: 4 correct in top 10
+
+    -   Masters cut rate: 3 in top 10
+
+```{r}
+set.seed(123)
+
+#model
+enet_mod <- logistic_reg(
+  penalty = tune(),
+  mixture = tune()
+) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+#build wf
+enet_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(enet_mod)
+
+#tuning grid
+enet_grid <- crossing(
+  tibble(over_ratio = c(0.5, 0.75, 1)),
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    mixture(range = c(0, 1)),
+    levels = c(30, 6)))
+
+
+
+# Tune elastic net model using cross-validation
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = masters_folds,
+  grid = enet_grid,
+  metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class,ppv),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_enet  <- select_best(enet_tune, metric = "roc_auc")
+
+
+#Now update our workflow
+final_enet_wf  <- finalize_workflow(enet_wf, best_enet)
+
+
+##Extract coefficients
+enet_coef <- final_enet_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Refit finalized model across CV folds
+# Saves predictions so they can be used for calibration
+enet_resamples <- fit_resamples(
+  final_enet_wf,
+  resamples = masters_folds,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(roc_auc, brier_class)
+)
+
+# Fit finalized model on training data and evaluate on 2022 test set
+enet_results <- final_enet_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class))
+
+
+# View 2022 test-set performance
+enet_results %>% collect_metrics()
+
+
+# View raw 2022 predictions ranked by predicted probability of top 10
+enet_results %>%
+  collect_predictions() %>%
+  arrange(desc(.pred_1))
+
+
+# Save predictions
+preds <- enet_results %>%
+  collect_predictions()
+
+# Add player names back to prediction table
+# player_name was treated as ID, so we attach it from test set
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View model's predicted players by top-10 probability
+preds %>%
+  arrange(desc(.pred_1)) %>%
+  select(player_name, top10_finish, .pred_1,.pred_class) 
+
+#roc curve
+roc_curve(preds, truth = top10_finish, .pred_1, event_level = "second") %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path() +
+  geom_abline(lty = 3) +
+  coord_equal() +
+  theme_bw()
+
+
+# Plot calibration before recalibration
+cal_plot_breaks(preds, truth = top10_finish, 
+                estimate = .pred_1, event_level = "second")
+
+
+# recalibrate
+masters_recal <- cal_validate_beta(enet_resamples, 
+                                   metrics = metric_set(roc_auc, brier_class), 
+                                   save_pred = TRUE)
+# view recalibrate metrics
+collect_metrics(masters_recal)
+
+
+
+preds %>%
+  ggplot(aes(.pred_1)) +
+  geom_histogram(col = "white", bins = 40) +
+  facet_wrap(~ top10_finish, ncol = 1, scales = "free") +
+  geom_rug(col = "blue", alpha = 0.5) + 
+  theme_bw() +
+  labs(x = "Probability Estimate of Top 10 Finish")
+
+
+collect_predictions(enet_resamples) %>%
+  ggplot(aes(.pred_1)) +
+  geom_histogram(col = "white", bins = 30) +
+  facet_wrap(~ top10_finish, ncol = 1) +
+  geom_rug(col = "blue", alpha = 0.5) +
+  theme_bw() +
+  labs(x = "Predicted Probability (Resampled)")
+
+
+# Plot calibrated CV predictions
+collect_predictions(masters_recal) %>%
+  filter(.type == "calibrated") %>%
+  cal_plot_breaks(truth = top10_finish, estimate = .pred_1, 
+                    step_size = 0.025, event_level = "second") +
+  ggtitle("Beta Calibration")
+
+
+#recal on test
+
+  # estimate beta calibration from CV resamples
+  masters_cal_model <- cal_estimate_beta(enet_resamples)
+  
+  # get 2022 test predictions
+  masters_pred <- enet_results %>%
+    collect_predictions() %>%
+    mutate(player_name = masters.test$player_name)
+  
+  # apply calibration to 2022 test predictions
+  masters_final_cal <- masters_pred %>%
+    cal_apply(masters_cal_model)
+  
+  
+  # Evaluate calibrated probabilities on 2022 test data
+  final_metrics <- metric_set(roc_auc, brier_class)
+  
+  masters_final_cal %>% final_metrics(top10_finish, .pred_1)
+  
+ 
+  # View recalibrated top-10 probabilities by player
+  masters_final_cal %>%
+    arrange(desc(.pred_1)) %>%
+    select(player_name, top10_finish, .pred_1,.pred_class) 
+  
+
+```
+
+### Lasso
+
+-   Optimal tuning param:
+
+    -   Penalty: 0.189
+
+    -   Over ratio: 0.5
+
+-   Coef Kept:
+
+    -   driving accuracy, driving distance, putts_round, sg_t2g, covered tee, gir_not_fair, past5_sg2t, past5_sa, masters_top10s_prior, masters_cut_rate_prior
+
+-   Results:
+
+    -   Accuracy: 0.7912
+
+    -   Kappa: 0.2346
+
+    -   Sens: 0.827
+
+    -   Spec: 0.500
+
+    -   ROC AUC: 0.7852
+
+    -   brier: 0.1522
+
+-   Actual Results
+
+    -   Predicted top 10
+
+        -   Justin Thomas (T8)
+
+        -   Will Zalatoris (T6)
+
+        -   Cameron Smith (T3)
+
+        -   Xander Schauffele (Cut)
+
+        -   Luke List (Cut)
+
+        -   John Rahm (T27)
+
+        -   Jordan Spieth (Cut)
+
+        -   Hideki Matsuyama (T14)
+
+        -   Scottie Scheffler (1)
+
+        -   Matt Fitzpatrick (T14)
+
+        -   Joaquin Niemann (T35)
+
+        -   Dustin Johnson (T12)
+
+        -   Russell Henley (T30)
+
+        -   Viktor Hovland (T27)
+
+        -   Tyrell Hatton (52)
+
+        -   Collin Morikawa (5)
+
+        -   Daniel Berger (T50)
+
+        -   Patrick Cantlay (T39)
+
+        -   Tony Finau (T35)
+
+-   Splines
+
+    -   Masters starts prior : 3 in top ten probabilities
+
+    -   ranking: 3 in top ten prob
+
+    -   Masters cut rate: 3
+
+```{r}
+set.seed(123)
+#model
+lasso_mod <- logistic_reg(
+  penalty = tune(),
+  mixture = 1
+) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+#build wf
+lasso_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(lasso_mod)
+
+#tuning grid
+lasso_grid <- crossing(
+  tibble(over_ratio = c(0.5, 0.75, 1)),
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    levels = 30))
+
+
+# Tune lasso model using cross-validation
+lasso_tune <- tune_grid(
+  lasso_wf,
+  resamples = masters_folds,
+  grid = lasso_grid,
+  metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class,ppv),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_lasso  <- select_best(lasso_tune, metric = "roc_auc")
+
+
+#Now update our workflow
+final_lasso_wf  <- finalize_workflow(lasso_wf, best_lasso)
+
+
+##Extract coefficients
+lasso_coef <- final_lasso_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Refit finalized model across CV folds
+# Saves predictions so they can be used for calibration
+lasso_resamples <- fit_resamples(
+  final_lasso_wf,
+  resamples = masters_folds,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(roc_auc, brier_class)
+)
+
+# Fit finalized model on training data and evaluate on 2022 test set
+lasso_results <- final_lasso_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class,))
+
+
+# View 2022 test-set performance
+lasso_results %>% collect_metrics()
+
+
+# View raw 2022 predictions ranked by predicted probability of top 10
+lasso_results %>%
+  collect_predictions() %>%
+  arrange(desc(.pred_1))
+
+
+# Save predictions
+lasso_preds <- lasso_results %>%
+  collect_predictions()
+
+# Add player names back to prediction table
+# player_name was treated as ID, so we attach it from test set
+lasso_preds <- lasso_preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View model's top 15 predicted players by top-10 probability
+lasso_preds %>%
+  arrange(desc(.pred_1)) %>%
+  select(player_name, top10_finish, .pred_1,.pred_class)
+  
+
+
+
+
+# Plot calibration before recalibration
+cal_plot_breaks(lasso_preds, truth = top10_finish, 
+                estimate = .pred_1, event_level = "second")
+
+
+# recalibrate
+lasso_recal <- cal_validate_beta(lasso_resamples, 
+                                   metrics = metric_set(roc_auc, brier_class), 
+                                   save_pred = TRUE)
+# view recalibrate metrics
+collect_metrics(lasso_recal)
+
+
+# Plot calibrated CV predictions
+collect_predictions(lasso_recal) %>%
+  filter(.type == "calibrated") %>%
+  cal_plot_windowed(truth = top10_finish, estimate = .pred_1, 
+                    step_size = 0.025, event_level = "second") +
+  ggtitle("Beta Calibration (Logistic)")
+
+
+#recal on test
+
+  # estimate beta calibration from CV resamples
+  lasso_cal_model <- cal_estimate_beta(lasso_resamples)
+  
+  # get 2022 test predictions
+  lasso_pred <- lasso_results %>%
+    collect_predictions() %>%
+    mutate(player_name = masters.test$player_name)
+  
+  # apply calibration to 2022 test predictions
+  lasso_final_cal <- lasso_pred %>%
+    cal_apply(lasso_cal_model)
+  
+  
+  # Evaluate calibrated probabilities on 2022 test data
+  final_metrics <- metric_set(roc_auc, brier_class)
+  
+  lasso_final_cal %>% final_metrics(top10_finish, .pred_1)
+  
+ 
+  # View recalibrated top-10 probabilities by player
+  lasso_final_cal %>%
+    arrange(desc(.pred_1)) %>%
+    select(player_name, top10_finish, .pred_1,.pred_class)
+```
+
+### Ridge
+
+-   Optimal tuning param:
+
+    -   Penalty: 0.672
+
+    -   Over ratio: 0.5
+
+-   Results:
+
+    -   Accuracy: 0.8241
+
+    -   Kappa: 0.2353
+
+    -   Sens: 0.8765
+
+    -   Spec: 0.4000
+
+    -   ROC AUC: 0.7877
+
+    -   brier: 0.1475
+
+-   Predicted & Actual Results
+
+    -   Predicted top 10
+
+        -   Justin Thomas (T8)
+
+        -   Cameron Smith (T3)
+
+        -   Will Zalatoris (T6)
+
+        -   Xander Schauffele (Cut)
+
+        -   Joaquin Niemann (T35)
+
+        -   Dustin Johnson (T12)
+
+        -   Jon Rahm (T27)
+
+        -   Jordan Spieth (Cut)
+
+        -   Hideki Matsuyama (T14)
+
+        -   Matt Fitzpatrick (T14)
+
+        -   Patrick Cantlay (T39)
+
+        -   Russell Henley (T30)
+
+        -   Luke List (Cut)
+
+        -   Paul Casey (WD need to remove)
+
+        -   Shane Lowry (T3)
+
+        -   Tony Finau (T35)
+
+        -   Daniel Berger (T50)
+
+        -   Adam Scott (T48)
+
+-   Splines
+
+    -   masters starts prior: 3 in top ten
+
+    -   Ranking: 3 in top ten
+
+    -   Masters Cut rate: 3
+
+```{r}
+set.seed(123)
+#model
+ridge_mod <- logistic_reg(
+  penalty = tune(),
+  mixture = 0
+) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+#build wf
+ridge_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(ridge_mod)
+
+#tuning grid
+ridge_grid <- crossing(
+  tibble(over_ratio = c(0.5, 0.75, 1)),
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    levels = 30))
+
+
+# Tune ridge model using cross-validation
+ridge_tune <- tune_grid(
+  ridge_wf,
+  resamples = masters_folds,
+  grid = ridge_grid,
+  metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class,ppv),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_ridge  <- select_best(ridge_tune, metric = "auc")
+
+
+#Now update our workflow
+final_ridge_wf  <- finalize_workflow(ridge_wf, best_ridge)
+
+
+##Extract coefficients
+ridge_coef <- final_ridge_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Refit finalized model across CV folds
+# Saves predictions so they can be used for calibration
+ridge_resamples <- fit_resamples(
+  final_ridge_wf,
+  resamples = masters_folds,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(roc_auc, brier_class)
+)
+
+# Fit finalized model on training data and evaluate on 2022 test set
+ridge_results <- final_ridge_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class))
+
+
+# View 2022 test-set performance
+ridge_results %>% collect_metrics()
+
+
+# View raw 2022 predictions ranked by predicted probability of top 10
+ridge_results %>%
+  collect_predictions() %>%
+  arrange(desc(.pred_1))
+
+
+# Save predictions
+ridge_preds <- ridge_results %>%
+  collect_predictions()
+
+# Add player names back to prediction table
+ridge_preds <- ridge_preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View model's top 15 predicted players by top-10 probability
+ridge_preds %>%
+  arrange(desc(.pred_1)) %>%
+  select(player_name, top10_finish, .pred_1,.pred_class)
+
+
+
+# Plot calibration before recalibration
+cal_plot_breaks(ridge_preds, truth = top10_finish, 
+                estimate = .pred_1, event_level = "second")
+
+
+# recalibrate
+ridge_recal <- cal_validate_beta(ridge_resamples, 
+                                 metrics = metric_set(roc_auc, brier_class), 
+                                 save_pred = TRUE)
+
+# view recalibrate metrics
+collect_metrics(ridge_recal)
+
+
+# Plot calibrated CV predictions
+collect_predictions(ridge_recal) %>%
+  filter(.type == "calibrated") %>%
+  cal_plot_windowed(truth = top10_finish, estimate = .pred_1, 
+                    step_size = 0.025, event_level = "second") +
+  ggtitle("Beta Calibration (Logistic)")
+
+
+# recal on test
+
+  # estimate beta calibration from CV resamples
+  ridge_cal_model <- cal_estimate_beta(ridge_resamples)
+  
+  # get 2022 test predictions
+  ridge_pred <- ridge_results %>%
+    collect_predictions() %>%
+    mutate(player_name = masters.test$player_name)
+  
+  # apply calibration to 2022 test predictions
+  ridge_final_cal <- ridge_pred %>%
+    cal_apply(ridge_cal_model)
+  
+  
+  # Evaluate calibrated probabilities on 2022 test data
+  final_metrics <- metric_set(roc_auc, brier_class)
+  
+  ridge_final_cal %>% final_metrics(top10_finish, .pred_1)
+  
+ 
+  # View recalibrated top-10 probabilities by player
+  ridge_final_cal %>%
+    arrange(desc(.pred_1)) %>%
+    select(player_name, top10_finish, .pred_1)
+```
+
+## Linear Regression
+
+### Logistic for made cut (Elastic Net)
+
+```{r}
+
+logit_data2 = all_data %>%
+  select(-top10_finish,-position,-total_score,-masters_missed_cuts_prior,-masters_cuts_made_prior)
+#str(logit_data2)
+
+
+
+logit_data2$made_cut = as.factor(logit_data2$made_cut)
+
+#split
+masters_split <- make_splits(
+  logit_data2 %>% filter(year < 2022),
+  logit_data2 %>% filter(year == 2022))
+
+masters.train <- training(masters_split)
+masters.test <- testing(masters_split)
+
+
+#train NIR 0.42645
+mean(masters.train$made_cut == 0)
+
+
+masters_recipe <- recipe(made_cut ~ ., data = masters.train) %>%
+  step_mutate(year = as.factor(year)) %>%
+  update_role(year,player_name, new_role = "id") %>%
+  step_rm(year,player_name)%>%
+
+  # fix prox vars
+  step_mutate(
+    prox_fair =
+      as.numeric(stringr::str_extract(prox_fair, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_fair, "(?<=')\\s*\\d+")) / 12,
+    prox_rough =
+      as.numeric(stringr::str_extract(prox_rough, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_rough, "(?<=')\\s*\\d+")) / 12,
+    prox_arg =
+      as.numeric(stringr::str_extract(prox_arg, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_arg, "(?<=')\\s*\\d+")) / 12
+  ) %>%
+  
+  # fix ranking
+  step_mutate(
+    ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+  ) %>%
+  
+  # constant imputations
+  step_mutate(
+    ranking = ifelse(is.na(ranking), 100, ranking),
+    wins = ifelse(is.na(wins), 0, wins),
+    top_10_season = ifelse(is.na(top_10_season), 0, top_10_season)
+  ) %>%
+  
+  # median for rest
+  step_impute_median(all_numeric_predictors()) %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_smote(made_cut, over_ratio = tune())
+
+
+
+masters_folds <- vfold_cv(masters.train, v = 10, repeats = 5, strata = made_cut)
+
+ctrl <- control_resamples(save_pred = TRUE)
+
+#str(masters.train)
+
+```
+
+```{r}
+set.seed(123)
+#model
+enet_mod <- logistic_reg(
+  penalty = tune(),
+  mixture = tune()
+) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+#build wf
+enet_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(enet_mod)
+
+#tuning grid
+enet_grid <- crossing(
+  tibble(over_ratio = c(0.5, 0.75, 1)),
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    mixture(range = c(0, 1)),
+    levels = c(30, 6)))
+
+
+
+# Tune elastic net model using cross-validation
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = masters_folds,
+  grid = enet_grid,
+  metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class,ppv),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_enet  <- select_best(enet_tune, metric = "roc_auc")
+
+
+#Now update our workflow
+final_enet_wf  <- finalize_workflow(enet_wf, best_enet)
+
+
+##Extract coefficients
+enet_coef <- final_enet_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Refit finalized model across CV folds
+# Saves predictions so they can be used for calibration
+enet_resamples <- fit_resamples(
+  final_enet_wf,
+  resamples = masters_folds,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(roc_auc, brier_class)
+)
+
+# Fit finalized model on training data and evaluate on 2022 test set
+enet_results <- final_enet_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(accuracy, roc_auc, kap, sens, spec, brier_class))
+
+
+# View 2022 test-set performance
+enet_results %>% collect_metrics()
+
+
+# View raw 2022 predictions ranked by predicted probability of top 10
+enet_results %>%
+  collect_predictions() %>%
+  arrange(desc(.pred_1))
+
+
+# Save predictions
+preds <- enet_results %>%
+  collect_predictions()
+
+# Add player names back to prediction table
+# player_name was treated as ID, so we attach it from test set
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+
+predicted_cut_players <- preds %>%
+  filter(.pred_class == "1") %>%
+  pull(player_name)
+
+
+
+```
+
+### Linear with those that made cut
+
+Predicted 10 best scores
+
+-   Jon Rahm (T27)
+
+-   Justin Thomas (T8)
+
+-   Adam Scott (T48)
+
+-   Hideki Matsuyama (T14)
+
+-   Cameron Smith (T3)
+
+-   Will Zalatoris (T6)
+
+-   Dustin Johnson (T12)
+
+-   Xander Schauffele (Cut)
+
+-   Jordan Speith (Cut)
+
+-   Scottie Scheffler (1)
+
+-   Extra 5
+
+    -   Luke List
+
+    -   Patrick Cantlay (T39)
+
+    -   Marc Leishman (T30)
+
+    -   Justin Rose (Cut)
+
+    -   Collin Morikawa (5)
+
+```{r}
+ 
+score_train <- all_data %>%
+  filter(year < 2022, made_cut == 1) %>%
+  select(-top10_finish, -made_cut, -position,-masters_missed_cuts_prior,-masters_cuts_made_prior)
+
+score_test <- all_data %>%
+  filter(year == 2022, player_name %in% predicted_cut_players) %>%
+  select(-top10_finish, -made_cut, -position,-masters_missed_cuts_prior,-masters_cuts_made_prior)
+
+
+score_data <- bind_rows(
+  score_train %>% mutate(split_set = "train"),
+  score_test %>% mutate(split_set = "test")
+)
+
+score_split <- make_splits(
+  list(
+    analysis = which(score_data$split_set == "train"),
+    assessment = which(score_data$split_set == "test")
+  ),
+  data = score_data
+)
+
+
+
+# score_data <- all_data %>%
+#   filter(made_cut == 1) %>%
+#   select(-top10_finish, -made_cut, -position)
+
+
+#str(score_data)
+
+# #split
+# masters_split <- make_splits(
+#   score_data %>% filter(year < 2022),
+#   score_data %>% filter(year == 2022))
+
+ masters.train <- training(score_split)
+ masters.test <- testing(score_split)
+
+
+
+masters_recipe <- recipe(total_score ~ ., data = masters.train) %>%
+  step_rm(split_set) %>%
+  step_mutate(year = as.factor(year)) %>%
+  update_role(year,player_name, new_role = "id") %>%
+
+  # fix prox vars
+  step_mutate(
+    prox_fair =
+      as.numeric(stringr::str_extract(prox_fair, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_fair, "(?<=')\\s*\\d+")) / 12,
+    prox_rough =
+      as.numeric(stringr::str_extract(prox_rough, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_rough, "(?<=')\\s*\\d+")) / 12,
+    prox_arg =
+      as.numeric(stringr::str_extract(prox_arg, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_arg, "(?<=')\\s*\\d+")) / 12
+  ) %>%
+  
+  # fix ranking
+  step_mutate(
+    ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+  ) %>%
+  
+  # constant imputations
+  step_mutate(
+    ranking = ifelse(is.na(ranking), 100, ranking),
+    wins = ifelse(is.na(wins), 0, wins),
+    top_10_season = ifelse(is.na(top_10_season), 0, top_10_season)
+  ) %>%
+  
+  # median for rest
+  step_impute_median(all_numeric_predictors()) %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+  
+
+
+
+masters_folds <- vfold_cv(masters.train, v = 10, repeats = 5,)
+
+ctrl <- control_resamples(save_pred = TRUE)
+
+#str(masters.train)
+
+
+```
+
+```{r}
+set.seed(123)
+#model
+enet_mod <- linear_reg(
+  penalty = tune(),
+  mixture = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("glmnet")
+
+
+#build wf
+enet_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(enet_mod)
+
+#tuning grid
+enet_grid <- crossing(
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    mixture(range = c(0, 1)),
+    levels = c(30, 6)))
+
+
+
+# Tune elastic net model using cross-validation
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = masters_folds,
+  grid = enet_grid,
+  metrics = metric_set(rmse,mae),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_enet  <- select_best(enet_tune, metric = "rmse")
+
+
+#Now update our workflow
+final_enet_wf  <- finalize_workflow(enet_wf, best_enet)
+
+
+##Extract coefficients
+enet_coef <- final_enet_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Fit finalized model on training data and evaluate on 2022 test set
+enet_results <- final_enet_wf %>%
+  last_fit(score_split,
+           metrics = metric_set(rmse,mae,rsq))
+
+
+# View 2022 test-set performance
+enet_results %>% collect_metrics()
+
+
+# View raw 2022 score predictions
+enet_results %>%
+  collect_predictions() %>%
+  arrange(.pred)
+
+
+# Save predictions
+preds <- enet_results %>%
+  collect_predictions()
+
+
+# Add player names back
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View predicted scores by player
+preds %>%
+  arrange(.pred) %>%
+  select(player_name, total_score, .pred)
+```
+
+## Linear (Avg score per Round)
+
+```{r}
+set.seed(123)
+all_data2 <- all_data %>%
+  mutate(
+    avg_score_per_round = if_else(
+      made_cut == 1,
+      total_score / 4,
+      total_score / 2
+    )
+  )
+
+str(all_data2)
+
+
+
+logit_data3 = all_data2 %>%
+  select(-top10_finish,-position,-total_score,-masters_missed_cuts_prior,-masters_cuts_made_prior,-made_cut)
+
+
+#split
+masters_split <- make_splits(
+  logit_data3 %>% filter(year < 2022),
+  logit_data3 %>% filter(year == 2022))
+
+masters.train <- training(masters_split)
+masters.test <- testing(masters_split)
+
+
+
+masters_recipe <- recipe(avg_score_per_round ~ ., data = masters.train) %>%
+  step_mutate(year = as.factor(year)) %>%
+  update_role(year,player_name, new_role = "id") %>%
+
+  # fix prox vars
+  step_mutate(
+    prox_fair =
+      as.numeric(stringr::str_extract(prox_fair, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_fair, "(?<=')\\s*\\d+")) / 12,
+    prox_rough =
+      as.numeric(stringr::str_extract(prox_rough, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_rough, "(?<=')\\s*\\d+")) / 12,
+    prox_arg =
+      as.numeric(stringr::str_extract(prox_arg, "^\\d+")) +
+      as.numeric(stringr::str_extract(prox_arg, "(?<=')\\s*\\d+")) / 12
+  ) %>%
+  
+  # fix ranking
+  step_mutate(
+    ranking = as.numeric(stringr::str_extract(ranking, "\\d+"))
+  ) %>%
+  
+  # constant imputations
+  step_mutate(
+    ranking = ifelse(is.na(ranking), 100, ranking),
+    wins = ifelse(is.na(wins), 0, wins),
+    top_10_season = ifelse(is.na(top_10_season), 0, top_10_season)
+  ) %>%
+  
+  # median for rest
+  step_impute_median(all_numeric_predictors()) %>%
+  #step_ns(masters_starts_prior, deg_free = 3) %>%
+  step_ns(ranking, deg_free = 3) %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors()) 
+
+
+
+
+masters_folds <- vfold_cv(masters.train, v = 10, repeats = 5)
+
+ctrl <- control_resamples(save_pred = TRUE)
+
+#str(masters.train)
+
+
+
+```
+
+### Elastic Net
+
+Tuning Parameters
+
+-   Penalty: 0.0418
+
+-   Mixture: 0.8
+
+Projected Top 10
+
+-   Hideki Matsuyam
+
+-   Jon Rahm
+
+-   Cameron Smith
+
+-   Will Zalatoris
+
+-   Scottie Scheffler
+
+-   Adam Scott
+
+-   Justin Thomas
+
+-   Matt Fitzpatrick
+
+-   Patrick Cantlay
+
+-   Dustin Johnson
+
+```{r}
+set.seed(123)
+#model
+enet_mod <- linear_reg(
+  penalty = tune(),
+  mixture = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("glmnet")
+
+
+#build wf
+enet_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(enet_mod)
+
+#tuning grid
+enet_grid <- crossing(
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    mixture(range = c(0, 1)),
+    levels = c(30, 6)))
+
+
+
+# Tune elastic net model using cross-validation
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = masters_folds,
+  grid = enet_grid,
+  metrics = metric_set(rmse,mae),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_enet  <- select_best(enet_tune, metric = "mae")
+
+
+#Now update our workflow
+final_enet_wf  <- finalize_workflow(enet_wf, best_enet)
+
+
+##Extract coefficients
+enet_coef <- final_enet_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Fit finalized model on training data and evaluate on 2022 test set
+enet_results <- final_enet_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(rmse,mae,rsq))
+
+
+# View 2022 test-set performance
+enet_results %>% collect_metrics()
+
+
+# View raw 2022 score predictions
+enet_results %>%
+  collect_predictions() %>%
+  arrange(.pred)
+
+
+# Save predictions
+preds <- enet_results %>%
+  collect_predictions()
+
+
+# Add player names back
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View predicted scores by player
+preds %>%
+  arrange(.pred) %>%
+  select(player_name, avg_score_per_round , .pred)
+```
+
+### Lasso
+
+Optimal Tuning Parameter
+
+-   Penalty: 0.0281
+
+Projected Top 10
+
+-   Hideki Matsuyam
+
+-   Jon Rahm
+
+-   Cameron Smith
+
+-   Will Zalatoris
+
+-   Scottie Scheffler
+
+-   Adam Scott
+
+-   Justin Thomas
+
+-   Matt Fitzpatrick
+
+-   Patrick Cantlay
+
+-   Dustin Johnson
+
+```{r}
+#model
+lasso_mod <- linear_reg(
+  penalty = tune(),
+  mixture = 1
+) %>%
+  set_mode("regression") %>%
+  set_engine("glmnet")
+
+
+#build wf
+lasso_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(lasso_mod)
+
+#tuning grid
+lasso_grid <- crossing(
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    levels = 30))
+
+
+
+# Tune elastic net model using cross-validation
+lasso_tune <- tune_grid(
+  lasso_wf,
+  resamples = masters_folds,
+  grid = lasso_grid,
+  metrics = metric_set(rmse,mae),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_lasso  <- select_best(lasso_tune, metric = "mae")
+
+
+#Now update our workflow
+final_lasso_wf  <- finalize_workflow(lasso_wf, best_lasso)
+
+
+##Extract coefficients
+lasso_coef <- final_lasso_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Fit finalized model on training data and evaluate on 2022 test set
+lasso_results <- final_lasso_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(rmse,mae,rsq))
+
+
+# View 2022 test-set performance
+lasso_results %>% collect_metrics()
+
+
+# View raw 2022 score predictions
+lasso_results %>%
+  collect_predictions() %>%
+  arrange(.pred)
+
+
+# Save predictions
+preds <- lasso_results %>%
+  collect_predictions()
+
+
+# Add player names back
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View predicted scores by player
+preds %>%
+  arrange(.pred) %>%
+  select(player_name, avg_score_per_round , .pred)
+  
+
+```
+
+### Ridge
+
+Optimal tuning parameter
+
+-   Penalty: 0.00001
+
+Projected top 10:
+
+-   Hideki Matsuyama
+
+-   Cameron Smith
+
+-   Will Zalatoris
+
+-   Jon Rahm
+
+-   Scottie Scheffler
+
+-   Adam Scott
+
+-   Justin Thomas
+
+-   Dustin Johnson
+
+-   Patrick Cantlay
+
+-   Marc Leishman
+
+```{r}
+set.seed(123)
+#model
+ridge_mod <- linear_reg(
+  penalty = tune(),
+  mixture = 0
+) %>%
+  set_mode("regression") %>%
+  set_engine("glmnet")
+
+
+#build wf
+ridge_wf <- workflow() %>%
+  add_recipe(masters_recipe) %>%
+  add_model(ridge_mod)
+
+#tuning grid
+ridge_grid <- crossing(
+  grid_regular(
+    penalty(range = c(-5, 0)),
+    levels = 30))
+
+
+
+# Tune elastic net model using cross-validation
+ridge_tune <- tune_grid(
+  ridge_wf,
+  resamples = masters_folds,
+  grid = ridge_grid,
+  metrics = metric_set(rmse,mae),
+  control = ctrl)
+
+
+##Pull the optimal tuning parameter combination
+best_ridge  <- select_best(ridge_tune, metric = "rmse")
+
+
+#Now update our workflow
+final_ridge_wf  <- finalize_workflow(ridge_wf, best_ridge)
+
+
+##Extract coefficients
+ridge_coef <- final_ridge_wf |>
+  fit(masters.train) |>
+  extract_fit_parsnip() |>
+  tidy()
+
+
+# Fit finalized model on training data and evaluate on 2022 test set
+ridge_results <- final_ridge_wf %>%
+  last_fit(masters_split,
+           metrics = metric_set(rmse,mae,rsq))
+
+
+# View 2022 test-set performance
+ridge_results %>% collect_metrics()
+
+
+# View raw 2022 score predictions
+ridge_results %>%
+  collect_predictions() %>%
+  arrange(.pred)
+
+
+# Save predictions
+preds <- ridge_results %>%
+  collect_predictions()
+
+
+# Add player names back
+preds <- preds %>%
+  mutate(player_name = masters.test$player_name)
+
+
+# View predicted scores by player
+preds %>%
+  arrange(.pred) %>%
+  select(player_name, avg_score_per_round , .pred)
+  
+```
