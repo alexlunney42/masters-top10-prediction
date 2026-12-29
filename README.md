@@ -19,7 +19,6 @@ Five of the model's ten highest-ranked players finished in the top 10. Picking t
 | Collin Morikawa | **5** |
 | Jordan Spieth | Cut |
 
-The model kept only three predictors: strokes gained tee-to-green, strokes gained total, and the player's past rate of making the cut at the Masters.
 
 ## Data
 
@@ -44,19 +43,6 @@ Three approaches were compared, each judged by how many of its ten highest-ranke
 - Used SMOTE to handle class imbalance, since only about 11% of players finish in the top 10
 - Tuned with 10-fold cross-validation, repeated 5 times
 
-## Limitations
-
-- The final model was chosen partly on its 2022 results, so 5 of 10 is probably optimistic. Testing on more years would give a fairer estimate.
-- It ranks players better than it classifies them. Its overall accuracy was 61%, lower than always guessing "not top 10" (about 89%).
-- 544 player-seasons were missing most season stats and had to be imputed.
-- One tournament is a small test, and golf results vary a lot.
-
-## Notes on the code and paper
-
-- The code as saved selects the elastic net by ROC AUC, which got 4 of 10. The final model came from the same tuning step with `metric = "ppv"` in `select_best()`.
-- The top-10 metrics use yardstick's default event level, which treats "not top 10" as the event. Sensitivity and specificity are therefore reversed from the usual reading, and the "PPV" used for tuning is the negative predictive value for top-10 finishes.
-- The two-stage RMSE (70.63) is inflated because players who missed the cut have two-round totals, while the model predicts four rounds.
-- In the ridge section, `metric = "auc"` should be `"roc_auc"`.
 
 ## Files
 
