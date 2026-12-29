@@ -26,7 +26,6 @@ Five of the model's ten highest-ranked players finished in the top 10. Picking t
 - **Masters results:** ESPN leaderboards, pulled with the `golfastr` R package
 - The 2020 Masters is excluded because it was played in November
 
-The stats files are not included here. To run the code, download them from the source above and update the file paths in the "Merge data" section.
 
 ## Approach
 
