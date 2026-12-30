@@ -45,8 +45,8 @@ Three approaches were compared, each judged by how many of its ten highest-ranke
 
 ## Files
 
-- `Final_Project_6302_Final_.qmd`: data preparation, modeling and evaluation
-- `STAT_6302_Final_Project.pdf`: full paper
+- `Final_Project_6302(Final).qmd`: data preparation, modeling and evaluation
+- `STAT 6302 Final Project.pdf`: full paper
 
 ## Tools
 
